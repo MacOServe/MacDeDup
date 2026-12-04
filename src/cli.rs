@@ -10,6 +10,16 @@ use crossbeam_channel::Receiver;
 use crate::types::{FileGroup, ReclaimMessage, ScanMessage, ScanPhase};
 use crate::{clone, scanner};
 
+/// `print!` that ignores write errors: if stdout is a pipe whose reader has
+/// gone (`MacDeDup --no-tui … | head`), keep working quietly rather than
+/// panicking or stopping part-way through a reclaim.
+macro_rules! say {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = write!(std::io::stdout(), $($arg)*);
+    }};
+}
+
 // Move to column 0 and erase to end of line.
 const CLR: &str = "\r\x1b[K";
 
@@ -50,7 +60,7 @@ pub fn run(
             "  {:3}. {} ({} copies, saves {})",
             i + 1,
             name,
-            g.files.len(),
+            g.pending_targets() + 1,
             ByteSize(g.savings()),
         ));
     }
@@ -65,8 +75,8 @@ pub fn run(
     }
 
     // Confirm
-    print!("Proceed with reclamation? [y/N] ");
-    io::stdout().flush()?;
+    say!("Proceed with reclamation? [y/N] ");
+    let _ = io::stdout().flush();
 
     let mut input = String::new();
     io::stdin().read_line(&mut input)?;
@@ -93,7 +103,7 @@ pub fn run(
 // cursor lands at column 0 of the new row regardless of terminal settings.
 // ---------------------------------------------------------------------------
 fn out(line: &str) {
-    print!("\r{line}\n");
+    say!("\r{line}\n");
     let _ = io::stdout().flush();
 }
 
@@ -118,20 +128,20 @@ fn run_scan(rx: Receiver<ScanMessage>) -> anyhow::Result<Vec<FileGroup>> {
 
                     ScanPhase::Grouping => {
                         // Close the walking line with \r\n so cursor lands at col 0.
-                        print!("{CLR}Scanning:  {} files found.\r\n", fmt_n(files_found));
-                        io::stdout().flush()?;
+                        say!("{CLR}Scanning:  {} files found.\r\n", fmt_n(files_found));
+                        let _ = io::stdout().flush();
                     }
 
                     ScanPhase::PrefixHashing => {
                         // Grouping is instant — no output for it.
-                        print!("Hashing:   quick pass  {}", progress_bar(0));
-                        io::stdout().flush()?;
+                        say!("Hashing:   quick pass  {}", progress_bar(0));
+                        let _ = io::stdout().flush();
                     }
 
                     ScanPhase::FullHashing => {
-                        print!("{CLR}Hashing:   quick pass  {} done.\r\n", progress_bar(100));
-                        print!("Hashing:   full pass   {}", progress_bar(0));
-                        io::stdout().flush()?;
+                        say!("{CLR}Hashing:   quick pass  {} done.\r\n", progress_bar(100));
+                        say!("Hashing:   full pass   {}", progress_bar(0));
+                        let _ = io::stdout().flush();
                     }
                 }
                 phase = p;
@@ -140,22 +150,22 @@ fn run_scan(rx: Receiver<ScanMessage>) -> anyhow::Result<Vec<FileGroup>> {
             ScanMessage::Progress { done, total } => match &phase {
                 ScanPhase::Walking => {
                     files_found = done;
-                    print!("{CLR}Scanning:  {} files…", fmt_n(done));
-                    io::stdout().flush()?;
+                    say!("{CLR}Scanning:  {} files…", fmt_n(done));
+                    let _ = io::stdout().flush();
                 }
                 ScanPhase::Grouping => {}
                 ScanPhase::PrefixHashing => {
                     if total > 0 {
                         let pct = (done * 100 / total).min(100);
-                        print!("{CLR}Hashing:   quick pass  {}", progress_bar(pct));
-                        io::stdout().flush()?;
+                        say!("{CLR}Hashing:   quick pass  {}", progress_bar(pct));
+                        let _ = io::stdout().flush();
                     }
                 }
                 ScanPhase::FullHashing => {
                     if total > 0 {
                         let pct = (done * 100 / total).min(100);
-                        print!("{CLR}Hashing:   full pass   {}", progress_bar(pct));
-                        io::stdout().flush()?;
+                        say!("{CLR}Hashing:   full pass   {}", progress_bar(pct));
+                        let _ = io::stdout().flush();
                     }
                 }
             },
@@ -164,24 +174,24 @@ fn run_scan(rx: Receiver<ScanMessage>) -> anyhow::Result<Vec<FileGroup>> {
                 // End whatever phase we were in, then blank line.
                 match &phase {
                     ScanPhase::Walking | ScanPhase::Grouping => {
-                        print!("{CLR}Scanning:  {} files found.\r\n", fmt_n(files_found));
+                        say!("{CLR}Scanning:  {} files found.\r\n", fmt_n(files_found));
                     }
                     ScanPhase::PrefixHashing => {
-                        print!("{CLR}Hashing:   quick pass  {} done.\r\n", progress_bar(100));
+                        say!("{CLR}Hashing:   quick pass  {} done.\r\n", progress_bar(100));
                     }
                     ScanPhase::FullHashing => {
-                        print!("{CLR}Hashing:   full pass   {} done.\r\n", progress_bar(100));
+                        say!("{CLR}Hashing:   full pass   {} done.\r\n", progress_bar(100));
                     }
                 }
                 // Blank line before results — \r\n ensures col 0.
-                print!("\r\n");
-                io::stdout().flush()?;
+                say!("\r\n");
+                let _ = io::stdout().flush();
                 return Ok(groups);
             }
 
             ScanMessage::Error(e) => {
-                print!("{CLR}\r\n");
-                io::stdout().flush()?;
+                say!("{CLR}\r\n");
+                let _ = io::stdout().flush();
                 return Err(anyhow::anyhow!(e));
             }
         }
@@ -196,18 +206,18 @@ fn run_reclaim(rx: Receiver<ReclaimMessage>) -> anyhow::Result<()> {
             ReclaimMessage::Progress { done, total, reclaimed } => {
                 if total > 0 {
                     let pct = (done * 100 / total).min(100);
-                    print!(
+                    say!(
                         "{CLR}Reclaiming: {} {} — {}/{}",
                         progress_bar(pct),
                         ByteSize(reclaimed),
                         fmt_n(done),
                         fmt_n(total),
                     );
-                    io::stdout().flush()?;
+                    let _ = io::stdout().flush();
                 }
             }
             ReclaimMessage::Done { total_reclaimed } => {
-                print!("{CLR}Reclaiming: {} done.\r\n", progress_bar(100));
+                say!("{CLR}Reclaiming: {} done.\r\n", progress_bar(100));
                 out(&format!("✓  Reclaimed {}.", ByteSize(total_reclaimed)));
                 if !errors.is_empty() {
                     out("");
@@ -220,8 +230,8 @@ fn run_reclaim(rx: Receiver<ReclaimMessage>) -> anyhow::Result<()> {
             }
             ReclaimMessage::Error(e) => {
                 errors.push(e.clone());
-                print!("{CLR}  ! {e}\r\n");
-                io::stdout().flush()?;
+                say!("{CLR}  ! {e}\r\n");
+                let _ = io::stdout().flush();
             }
         }
     }

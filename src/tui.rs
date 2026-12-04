@@ -467,7 +467,7 @@ fn render_review(frame: &mut Frame, state: &ReviewState) {
                 "[{}] {:40} ×{}  {}",
                 check,
                 truncate(&name, 40),
-                g.files.len(),
+                g.pending_targets() + 1,
                 saves,
             ))
         })
@@ -536,11 +536,18 @@ fn render_group_detail(frame: &mut Frame, state: &ReviewState, area: Rect) {
             .fg(Color::Red)
             .add_modifier(Modifier::BOLD),
     )));
-    for f in &group.files[1..] {
-        lines.push(Line::from(Span::styled(
-            format!("  {}", f.path.display()),
-            Style::default().fg(Color::Gray),
-        )));
+    for (i, f) in group.files.iter().enumerate().skip(1) {
+        if group.is_clone_of_source(i) {
+            lines.push(Line::from(Span::styled(
+                format!("  {}  (already a clone)", f.path.display()),
+                Style::default().fg(Color::DarkGray),
+            )));
+        } else {
+            lines.push(Line::from(Span::styled(
+                format!("  {}", f.path.display()),
+                Style::default().fg(Color::Gray),
+            )));
+        }
     }
 
     frame.render_widget(

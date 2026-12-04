@@ -1,10 +1,10 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::{BufReader, Read};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
 
 use blake3::Hasher;
 use crossbeam_channel::Sender;
@@ -13,8 +13,8 @@ use walkdir::WalkDir;
 
 use crate::types::{FileGroup, FileInfo, ScanMessage, ScanPhase};
 
-const PREFIX_LEN: usize = 4_096; // 4 KB quick-hash
-const READ_BUF: usize = 65_536;  // 64 KB read buffer for full hash
+const READ_BUF: usize = 65_536; // 64 KB: read buffer, and each end read by the quick hash
+const QUICK_MAX: u64 = 1 << 20; // files up to 1 MB skip the quick hash
 
 pub fn scan(paths: Vec<PathBuf>, min_size: u64, scan_library: bool, tx: Sender<ScanMessage>) {
     if let Err(e) = scan_inner(paths, min_size, scan_library, &tx) {
@@ -71,6 +71,9 @@ fn scan_inner(
                 size,
                 inode: meta.ino(),
                 device: meta.dev(),
+                nlink: meta.nlink(),
+                mtime: (meta.mtime(), meta.mtime_nsec()),
+                blocks: None,
             });
 
             walked += 1;
@@ -85,62 +88,41 @@ fn scan_inner(
     })
     .ok();
 
-    // ── Phase 2: Group by size ────────────────────────────────────────────────
+    // ── Phase 2: Group by volume and size ────────────────────────────────────
+    // Only files of the same size can be copies, and APFS clones only work
+    // within one volume, so files on different volumes are never grouped.
     tx.send(ScanMessage::Phase(ScanPhase::Grouping)).ok();
 
-    let mut by_size: HashMap<u64, Vec<FileInfo>> = HashMap::new();
-    for file in all_files {
-        by_size.entry(file.size).or_default().push(file);
-    }
+    let candidates = regroup(all_files.into_iter().map(|f| ((f.device, f.size), f)));
 
-    // Flatten to one list of candidates (files that share a size with ≥1 other).
-    // Flattening lets rayon schedule every individual file independently in
-    // phases 3 and 4, rather than one thread per size-group.
-    let candidates: Vec<FileInfo> = by_size
-        .into_values()
-        .filter(|g| g.len() > 1 && !all_same_inode(g))
-        .flatten()
-        .collect();
+    // Up to 1 MB a file is hashed in full straight away — one read. Bigger files
+    // first get a quick hash of their first and last 64 KB, and are read in
+    // full only if that matches another file's quick hash.
+    let (mut to_hash, large): (Vec<FileInfo>, Vec<FileInfo>) =
+        candidates.into_iter().partition(|f| f.size <= QUICK_MAX);
 
-    if candidates.is_empty() {
-        tx.send(ScanMessage::Done(vec![])).ok();
-        return Ok(());
-    }
-
-    // ── Phase 3: Prefix hash — all candidates fully in parallel ──────────────
+    // ── Phase 3: Quick hash (first + last 64 KB) of big files ────────────────
     tx.send(ScanMessage::Phase(ScanPhase::PrefixHashing)).ok();
 
-    let prefix_total = candidates.len() as u64;
-    let prefix_done = Arc::new(AtomicU64::new(0));
-    let tx_p = tx.clone();
-    let pd = prefix_done.clone();
-
-    let prefix_hashed: Vec<(FileInfo, [u8; 32])> = candidates
+    let quick_total = large.len() as u64;
+    let quick_done = AtomicU64::new(0);
+    let quick_hashed: Vec<(FileInfo, [u8; 32])> = large
         .into_par_iter()
         .filter_map(|file| {
-            let h = hash_prefix(&file.path)?;
-            let done = pd.fetch_add(1, Ordering::Relaxed) + 1;
+            let h = hash_quick(&file.path, file.size)?;
+            let done = quick_done.fetch_add(1, Ordering::Relaxed) + 1;
             if done % 100 == 0 {
-                tx_p.send(ScanMessage::Progress { done, total: prefix_total }).ok();
+                tx.send(ScanMessage::Progress { done, total: quick_total }).ok();
             }
             Some((file, h))
         })
         .collect();
 
-    // Regroup by (size, prefix_hash).  Size is kept in the key so files from
-    // different size-groups can never collide even on an accidental hash match.
-    let mut by_prefix: HashMap<(u64, [u8; 32]), Vec<FileInfo>> = HashMap::new();
-    for (file, hash) in prefix_hashed {
-        by_prefix.entry((file.size, hash)).or_default().push(file);
-    }
+    to_hash.extend(regroup(
+        quick_hashed.into_iter().map(|(f, h)| ((f.device, f.size, h), f)),
+    ));
 
-    let prefix_candidates: Vec<FileInfo> = by_prefix
-        .into_values()
-        .filter(|g| g.len() > 1 && !all_same_inode(g))
-        .flatten()
-        .collect();
-
-    if prefix_candidates.is_empty() {
+    if to_hash.is_empty() {
         tx.send(ScanMessage::Done(vec![])).ok();
         return Ok(());
     }
@@ -148,43 +130,92 @@ fn scan_inner(
     // ── Phase 4: Full hash — remaining candidates fully in parallel ───────────
     tx.send(ScanMessage::Phase(ScanPhase::FullHashing)).ok();
 
-    let full_total = prefix_candidates.len() as u64;
-    let full_done = Arc::new(AtomicU64::new(0));
-    let tx_f = tx.clone();
-    let fd = full_done.clone();
-
-    let full_hashed: Vec<(FileInfo, [u8; 32])> = prefix_candidates
+    let full_total = to_hash.len() as u64;
+    let full_done = AtomicU64::new(0);
+    let full_hashed: Vec<(FileInfo, [u8; 32])> = to_hash
         .into_par_iter()
         .filter_map(|file| {
             let h = hash_full(&file.path)?;
-            let done = fd.fetch_add(1, Ordering::Relaxed) + 1;
+            let done = full_done.fetch_add(1, Ordering::Relaxed) + 1;
             if done % 20 == 0 {
-                tx_f.send(ScanMessage::Progress { done, total: full_total }).ok();
+                tx.send(ScanMessage::Progress { done, total: full_total }).ok();
             }
             Some((file, h))
         })
         .collect();
 
-    // Regroup by (size, full_hash) — these are the definitive duplicate sets.
-    let mut by_full: HashMap<(u64, [u8; 32]), Vec<FileInfo>> = HashMap::new();
+    // Regroup by (volume, size, full_hash) — the definitive duplicate sets.
+    let mut by_full: HashMap<(u64, u64, [u8; 32]), Vec<FileInfo>> = HashMap::new();
     for (file, hash) in full_hashed {
-        by_full.entry((file.size, hash)).or_default().push(file);
+        by_full.entry((file.device, file.size, hash)).or_default().push(file);
     }
 
     let mut groups: Vec<FileGroup> = by_full
         .into_values()
-        .filter(|g| g.len() > 1 && !all_same_inode(g))
-        .map(|mut files| {
-            files.sort_by(|a, b| a.path.cmp(&b.path));
-            let size = files[0].size;
-            FileGroup { size, files, selected: true }
-        })
+        .collect::<Vec<_>>()
+        .into_par_iter()
+        .filter_map(build_group)
         .collect();
 
     groups.sort_by(|a, b| b.savings().cmp(&a.savings()));
 
     tx.send(ScanMessage::Done(groups)).ok();
     Ok(())
+}
+
+/// Group files by `key` and keep only groups holding two or more distinct
+/// files (hard links to one file are one file), flattened back into one list
+/// so rayon can schedule every file independently.
+fn regroup<K: std::hash::Hash + Eq>(files: impl Iterator<Item = (K, FileInfo)>) -> Vec<FileInfo> {
+    let mut groups: HashMap<K, Vec<FileInfo>> = HashMap::new();
+    for (k, f) in files {
+        groups.entry(k).or_default().push(f);
+    }
+    groups
+        .into_values()
+        .filter(|g| !all_same_inode(g))
+        .flatten()
+        .collect()
+}
+
+/// Turn one set of identical files into a reclaimable group, or None if
+/// cloning would free nothing.
+///
+/// - Several names of one file (hard links) count once.
+/// - The source is the file most of the others already share blocks with, so
+///   copies cloned on an earlier run are left as they are.
+/// - A hard-linked target is left alone: cloning one of its names would break
+///   the link and free nothing while the other names keep the old data.
+/// - Targets already sharing the source's blocks free nothing and are skipped.
+fn build_group(mut files: Vec<FileInfo>) -> Option<FileGroup> {
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    let mut seen = HashSet::new();
+    files.retain(|f| seen.insert((f.device, f.inode)));
+    if files.len() < 2 {
+        return None;
+    }
+
+    for f in files.iter_mut() {
+        f.blocks = physical_blocks(&f.path, f.size);
+    }
+
+    let mut sharing: HashMap<(i64, i64), usize> = HashMap::new();
+    for b in files.iter().filter_map(|f| f.blocks) {
+        *sharing.entry(b).or_default() += 1;
+    }
+    let shared = |f: &FileInfo| f.blocks.map_or(1, |b| sharing[&b]);
+    // max_by_key keeps the last maximum, so search in reverse to prefer the
+    // first path among equals.
+    let src = (0..files.len())
+        .rev()
+        .max_by_key(|&i| (shared(&files[i]), files[i].nlink > 1))?;
+    let source = files.remove(src);
+
+    files.retain(|f| f.nlink == 1);
+    files.insert(0, source);
+
+    let group = FileGroup { size: files[0].size, files, selected: true };
+    (group.savings() > 0).then_some(group)
 }
 
 // ---------------------------------------------------------------------------
@@ -211,14 +242,50 @@ fn all_same_inode(files: &[FileInfo]) -> bool {
     files.iter().all(|f| (f.inode, f.device) == first)
 }
 
-fn hash_prefix(path: &Path) -> Option<[u8; 32]> {
-    let file = File::open(path).ok()?;
-    let mut reader = BufReader::new(file);
-    let mut buf = [0u8; PREFIX_LEN];
-    let n = reader.read(&mut buf).ok()?;
+/// Hash of the size and the first and last 64 KB. Files that differ here can't
+/// be copies; only files whose quick hashes match are read in full. Reading
+/// both ends tells apart files that share a header (videos, disk images,
+/// documents from one template) far better than the start alone.
+fn hash_quick(path: &Path, size: u64) -> Option<[u8; 32]> {
+    let mut file = File::open(path).ok()?;
     let mut h = Hasher::new();
-    h.update(&buf[..n]);
+    h.update(&size.to_le_bytes());
+    let mut buf = vec![0u8; READ_BUF];
+    for start in [0, size.saturating_sub(READ_BUF as u64)] {
+        file.seek(SeekFrom::Start(start)).ok()?;
+        let mut filled = 0;
+        while filled < buf.len() {
+            match file.read(&mut buf[filled..]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(_) => return None,
+            }
+        }
+        h.update(&buf[..filled]);
+    }
     Some(*h.finalize().as_bytes())
+}
+
+/// Physical disk offsets of a file's first and last byte (`F_LOG2PHYS_EXT`).
+/// APFS clones share blocks, so clones of one another report the same
+/// offsets while independent copies don't. None when it can't be told (not
+/// APFS, a compressed file, …), in which case the file counts as a copy.
+pub(crate) fn physical_blocks(path: &Path, size: u64) -> Option<(i64, i64)> {
+    if size == 0 {
+        return None;
+    }
+    let file = File::open(path).ok()?;
+    let at = |offset: u64| -> Option<i64> {
+        let mut l2p = libc::log2phys {
+            l2p_flags: 0,
+            l2p_contigbytes: 1,
+            l2p_devoffset: offset as libc::off_t,
+        };
+        // SAFETY: l2p is a valid log2phys the kernel reads and fills in.
+        let r = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_LOG2PHYS_EXT, &mut l2p) };
+        (r == 0).then_some(l2p.l2p_devoffset)
+    };
+    Some((at(0)?, at(size - 1)?))
 }
 
 fn hash_full(path: &Path) -> Option<[u8; 32]> {

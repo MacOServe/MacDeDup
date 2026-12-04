@@ -468,7 +468,7 @@ dependencies = [
 
 [[package]]
 name = "macdedup"
-version = "1.1.2"
+version = "1.2.0"
 dependencies = [
  "anyhow",
  "blake3",
